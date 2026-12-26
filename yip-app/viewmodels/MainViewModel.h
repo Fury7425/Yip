@@ -5,10 +5,13 @@
 #include "viewmodels.RecordingEntry.g.h"
 
 #include "Settings.h"
+#include "WavProbe.h"
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 namespace winrt::yip::viewmodels::implementation {
@@ -55,11 +58,11 @@ struct RecordingEntry : RecordingEntryT<RecordingEntry> {
     winrt::hstring FileName() const noexcept { return m_fileName; }
     void FileName(winrt::hstring const& v) { m_fileName = v; }
     winrt::hstring Duration() const noexcept { return m_duration; }
-    void Duration(winrt::hstring const& v) { m_duration = v; }
+    void Duration(winrt::hstring const& v);
     winrt::hstring ModifiedAt() const noexcept { return m_modifiedAt; }
     void ModifiedAt(winrt::hstring const& v) { m_modifiedAt = v; }
     winrt::hstring Subtitle() const noexcept { return m_subtitle; }
-    void Subtitle(winrt::hstring const& v) { m_subtitle = v; }
+    void Subtitle(winrt::hstring const& v);
 
     bool IsPlaying() const noexcept { return m_isPlaying; }
     void IsPlaying(bool v);
@@ -106,6 +109,13 @@ struct MainViewModel : MainViewModelT<MainViewModel> {
     {
         return m_recordings;
     }
+
+    // The settings behind this view model, for App to keep the window's place
+    // in. Not projected.
+    ::yip::Settings& Store() noexcept { return m_settings; }
+    // Put the selection back after a closing window's picker cleared it. Unlike
+    // the projected setter this is not a pick, so nothing is remembered.
+    void RestoreDeviceIndex(int32_t v);
 
     int32_t SelectedDeviceIndex() const noexcept { return m_selectedDeviceIndex; }
     void SelectedDeviceIndex(int32_t v);
@@ -213,7 +223,14 @@ private:
         bool probed{false};
     };
 
+    using Probes = std::unordered_map<std::wstring, ::yip::AudioInfo>;
+
     void Raise(winrt::hstring const& name);
+    static void ApplyProbe(Row& row, std::optional<::yip::AudioInfo> const& info);
+    // Read these files' headers on a pool thread and fill the list in as they
+    // arrive. Dropped once another refresh bumps m_probeGen.
+    winrt::fire_and_forget ProbeInBackground(std::vector<std::filesystem::path> paths);
+    void ApplyProbes(Probes const& found);
     std::filesystem::path NextRecordingPath() const;
     void SetStatus(winrt::hstring const& s);
     void SetError(winrt::hstring const& s);
@@ -269,6 +286,8 @@ private:
     winrt::hstring m_filterText{L""};
     winrt::hstring m_recordingsSummary{L""};
     std::vector<Row> m_rows;
+    // Bumped by every refresh. Read by the probing thread to know it is stale.
+    std::atomic<uint32_t> m_probeGen{0};
 
     // Resolved from App.xaml on first read and cached, because the button's
     // visual states ask for it often. Dropped on a theme change so the next

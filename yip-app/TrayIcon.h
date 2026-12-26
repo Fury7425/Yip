@@ -23,6 +23,8 @@ public:
         std::function<void()> onShow;             // left click, or "Open Yip"
         std::function<void()> onToggleRecording;  // menu
         std::function<void()> onExit;             // menu
+        std::function<bool()> isClickThrough;     // menu check mark
+        std::function<void()> onToggleClickThrough;
     };
 
     explicit TrayIcon(Callbacks callbacks);
@@ -35,8 +37,9 @@ public:
 
     // Balloon over the icon. Says where the window went the first time it is
     // closed to the tray (on Windows 11 a new icon starts life in the overflow
-    // flyout, so it cannot say that by being there) and warns of a take with no
-    // signal. No-op until the icon is registered.
+    // flyout, so it cannot say that by being there), warns of a take with no
+    // signal and reports errors no window is open to show. Text too long for a
+    // balloon is cut. No-op until the icon is registered.
     void ShowHint(const wchar_t* title, const wchar_t* body);
 
     // True once the shell has accepted the icon.

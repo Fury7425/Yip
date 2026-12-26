@@ -29,7 +29,7 @@ struct MainWindow : MainWindowT<MainWindow> {
     void OnWaveSizeChanged(winrt::Windows::Foundation::IInspectable const& sender,
                            winrt::Microsoft::UI::Xaml::SizeChangedEventArgs const& args);
     void OnAcknowledgeClip(winrt::Windows::Foundation::IInspectable const& sender,
-                           winrt::Microsoft::UI::Xaml::Input::TappedRoutedEventArgs const& args);
+                           winrt::Microsoft::UI::Xaml::RoutedEventArgs const& args);
     void OnDismissError(winrt::Microsoft::UI::Xaml::Controls::InfoBar const& sender,
                         winrt::Windows::Foundation::IInspectable const& args);
 
@@ -183,6 +183,7 @@ private:
     double DpiScale() const noexcept;
     void UpdateRecordButtonShape();
     void UpdateEmptyState();
+    void UpdateClipLamp();
     // Press feedback on the record button, driven by ButtonBase::IsPressed.
     void WireRecordButtonPress();
     void PressRecordButton(bool down);

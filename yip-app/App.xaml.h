@@ -9,7 +9,6 @@
 
 #include <atomic>
 #include <memory>
-#include <optional>
 
 #include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Windows.Graphics.h>
@@ -77,6 +76,14 @@ private:
 
     void ToggleRecording();
 
+    // Balloon the view model's current error, if there is one and no window is
+    // open to show it. A failed hotkey take was otherwise silent.
+    void NotifyIfHidden(const wchar_t* title);
+
+    // Keep the main window's place, across restarts included, unless it is
+    // minimised or maximised.
+    void RememberWindowRect();
+
     winrt::yip::viewmodels::MainViewModel m_viewModel{nullptr};
     winrt::event_token m_vmToken{};
     winrt::Microsoft::UI::Xaml::Window m_window{nullptr};
@@ -90,11 +97,6 @@ private:
     ::yip::RecordingStateBus::Token m_stateToken{0};
     winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_idleTimer{nullptr};
     winrt::Windows::System::DispatcherQueueController m_systemQueue{nullptr};
-
-    // Where the main window was when it last closed, so the next one opens in
-    // the same place. Empty until a restored (not minimised or maximised)
-    // window has closed once.
-    std::optional<winrt::Windows::Graphics::RectInt32> m_windowRect;
 
     // Set once Quit() is under way, so the Closing handler stops intercepting.
     bool m_quitting{false};

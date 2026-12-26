@@ -223,6 +223,7 @@ MainWindow::MainWindow(winrt::yip::viewmodels::MainViewModel const& viewModel)
 
     UpdateRecordButtonShape();
     UpdateEmptyState();
+    UpdateClipLamp();
     UpdatePlaybackBar();
     // Raised while no window existed (a hotkey conflict at launch, a take that
     // ended by itself in the tray): this window is the first chance to show it.
@@ -289,7 +290,8 @@ void MainWindow::Teardown()
     m_menuEntry = nullptr;
     DeviceCombo().ItemsSource(nullptr);
     RecordingsList().ItemsSource(nullptr);
-    m_viewModel.SelectedDeviceIndex(selectedDevice);
+    winrt::get_self<winrt::yip::viewmodels::implementation::MainViewModel>(m_viewModel)
+        ->RestoreDeviceIndex(selectedDevice);
 }
 
 winrt::yip::viewmodels::MainViewModel MainWindow::ViewModel()
@@ -645,7 +647,7 @@ void MainWindow::OnViewModelPropertyChanged(
         // driven here rather than bound one-way and fought over.
         ErrorBar().IsOpen(m_viewModel.HasError());
     } else if (name == L"HasClipped") {
-        ClipLamp().Opacity(m_viewModel.HasClipped() ? 1.0 : 0.18);
+        UpdateClipLamp();
     } else if (name == L"IsEmpty") {
         UpdateEmptyState();
     } else if (name == L"IsPlaybackLoaded" || name == L"IsPlaybackLive") {
@@ -714,8 +716,15 @@ void MainWindow::UpdateEmptyState()
     }
 }
 
+void MainWindow::UpdateClipLamp()
+{
+    const bool lit = m_viewModel.HasClipped();
+    ClipLamp().Opacity(lit ? 1.0 : 0.18);
+    ClipLamp().IsTabStop(lit);
+}
+
 void MainWindow::OnAcknowledgeClip(winrt::Windows::Foundation::IInspectable const& /*sender*/,
-                                   winrt::Microsoft::UI::Xaml::Input::TappedRoutedEventArgs const& /*args*/)
+                                   winrt::Microsoft::UI::Xaml::RoutedEventArgs const& /*args*/)
 {
     m_viewModel.AcknowledgeClip();
 }

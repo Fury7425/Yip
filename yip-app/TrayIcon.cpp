@@ -24,6 +24,8 @@ constexpr uint64_t kSilenceWarnMs = 10000;
 constexpr UINT kCmdToggleRecording = 0x100;
 constexpr UINT kCmdShow = 0x101;
 constexpr UINT kCmdExit = 0x102;
+constexpr UINT kCmdTogglePause = 0x103;
+constexpr UINT kCmdClickThrough = 0x104;
 
 // NIM_ADD fails while the shell is still coming up, which is exactly the case
 // when Yip is launched at sign-in. Giving up on the first failure is the other
@@ -199,8 +201,10 @@ void TrayIcon::ShowHint(const wchar_t* title, const wchar_t* body)
     nid.uID = kIconId;
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;  // a window closing is not an event worth a chime
-    ::wcscpy_s(nid.szInfoTitle, title);
-    ::wcscpy_s(nid.szInfo, body);
+    // Truncating copies: an error message is as long as it is, and wcscpy_s ends
+    // the process over one that does not fit.
+    ::wcsncpy_s(nid.szInfoTitle, title, _TRUNCATE);
+    ::wcsncpy_s(nid.szInfo, body, _TRUNCATE);
     ::Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
@@ -237,8 +241,17 @@ void TrayIcon::ShowMenu(POINT anchor)
 
     ::AppendMenuW(menu, MF_STRING, kCmdToggleRecording,
                   m_recording ? L"Stop recording" : L"Start recording");
+    if (m_recording) {
+        ::AppendMenuW(menu, MF_STRING, kCmdTogglePause,
+                      ::rec_is_paused() ? L"Resume recording" : L"Pause recording");
+    }
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     ::AppendMenuW(menu, MF_STRING, kCmdShow, L"Open Yip");
+    // Ctrl+click on the pill turns this on, and from then on the pill cannot be
+    // clicked to turn it back off. This is the way out.
+    const bool clickThrough = m_callbacks.isClickThrough && m_callbacks.isClickThrough();
+    ::AppendMenuW(menu, MF_STRING | (clickThrough ? MF_CHECKED : MF_UNCHECKED), kCmdClickThrough,
+                  L"Clicks pass through the pill");
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     ::AppendMenuW(menu, MF_STRING, kCmdExit, L"Exit");
 
@@ -258,6 +271,17 @@ void TrayIcon::ShowMenu(POINT anchor)
     switch (command) {
         case kCmdToggleRecording:
             if (m_callbacks.onToggleRecording) m_callbacks.onToggleRecording();
+            break;
+        case kCmdTogglePause:
+            // The pill picks the change up from its next meter snapshot.
+            if (::rec_is_paused()) {
+                (void)::rec_resume();
+            } else {
+                (void)::rec_pause();
+            }
+            break;
+        case kCmdClickThrough:
+            if (m_callbacks.onToggleClickThrough) m_callbacks.onToggleClickThrough();
             break;
         case kCmdShow:
             if (m_callbacks.onShow) m_callbacks.onShow();

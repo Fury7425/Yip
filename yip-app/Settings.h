@@ -36,6 +36,18 @@ struct Settings {
     // Off: no pill at all, takes included. A change lands live, mid-take too.
     bool show_indicator{true};
 
+    // Endpoint id of the input the user last picked. Empty until they pick
+    // one; kept while that device is unplugged, so it is chosen again when it
+    // comes back.
+    std::wstring input_device;
+
+    // Where the main window last was, in physical pixels. A zero size means it
+    // has never been saved.
+    int32_t window_x{0};
+    int32_t window_y{0};
+    int32_t window_w{0};
+    int32_t window_h{0};
+
     // Returns the path to the settings file, creating parent dirs.
     static std::filesystem::path SettingsPath();
 

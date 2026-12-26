@@ -12,6 +12,7 @@
 #include "ThemeColors.h"
 #include "WavProbe.h"
 
+#include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Windows.ApplicationModel.DataTransfer.h>
 #include <winrt/Windows.Storage.h>
@@ -25,6 +26,7 @@
 #include <iomanip>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
 
 using namespace std::chrono_literals;
 
@@ -65,6 +67,12 @@ constexpr std::chrono::milliseconds kTakeSizeInterval{1000};
 
 // How long playback may sit paused before its player is released.
 constexpr std::chrono::seconds kPausedReleaseAfter{30};
+
+// Up to this many unread files are probed on the spot, so a take that just
+// ended appears complete. More than that (a big folder on first open) goes to a
+// pool thread and lands in batches.
+constexpr size_t kInlineProbes = 8;
+constexpr size_t kProbeBatch = 32;
 
 /// Map an amplitude onto the meter's logarithmic 0..1 travel. A linear bar
 /// spends its whole length in the bottom fifth and tells you nothing.
@@ -291,6 +299,20 @@ void RecordingEntry::SetPlaybackGlyph(bool paused)
     Raise(L"PlayGlyph");
 }
 
+void RecordingEntry::Duration(winrt::hstring const& v)
+{
+    if (m_duration == v) return;
+    m_duration = v;
+    Raise(L"Duration");
+}
+
+void RecordingEntry::Subtitle(winrt::hstring const& v)
+{
+    if (m_subtitle == v) return;
+    m_subtitle = v;
+    Raise(L"Subtitle");
+}
+
 void RecordingEntry::Raise(winrt::hstring const& name)
 {
     m_propertyChanged(*this, winrt::Microsoft::UI::Xaml::Data::PropertyChangedEventArgs{name});
@@ -305,12 +327,26 @@ MainViewModel::MainViewModel()
     fs::create_directories(m_settings.output_folder, ec);
 }
 
-void MainViewModel::SelectedDeviceIndex(int32_t v)
+void MainViewModel::RestoreDeviceIndex(int32_t v)
 {
     if (m_selectedDeviceIndex == v) return;
     m_selectedDeviceIndex = v;
     Raise(L"SelectedDeviceIndex");
     Raise(L"CanRecord");
+}
+
+void MainViewModel::SelectedDeviceIndex(int32_t v)
+{
+    if (m_selectedDeviceIndex == v) return;
+    RestoreDeviceIndex(v);
+
+    // Only a pick lands here with a device: RefreshDevices moves the index
+    // itself, so falling back to the default never overwrites the choice.
+    if (v < 0 || static_cast<uint32_t>(v) >= m_devices.Size()) return;
+    std::wstring id{m_devices.GetAt(static_cast<uint32_t>(v)).Id()};
+    if (id == m_settings.input_device) return;
+    m_settings.input_device = std::move(id);
+    (void)m_settings.Save();
 }
 
 winrt::Microsoft::UI::Xaml::Media::Brush MainViewModel::RecordButtonBrush() const
@@ -349,6 +385,7 @@ void MainViewModel::RefreshDevices()
 
     int defaultIdx = -1;
     int restoredIdx = -1;
+    int pickedIdx = -1;
     int idx = 0;
     for (auto& d : devices) {
         auto id = winrt::to_hstring(d.id);
@@ -357,6 +394,7 @@ void MainViewModel::RefreshDevices()
                                                    d.isCapture, d.isDefault));
         if (d.isDefault && defaultIdx < 0 && d.isCapture) defaultIdx = idx;
         if (!previousId.empty() && id == previousId) restoredIdx = idx;
+        if (!m_settings.input_device.empty() && id == m_settings.input_device) pickedIdx = idx;
         ++idx;
     }
     m_devices.ReplaceAll(entries);
@@ -365,8 +403,11 @@ void MainViewModel::RefreshDevices()
     // so decide from `previousId`, captured before the swap, not from the
     // index. Falling back to the default matters: keeping a stale index would
     // silently point the next take at whichever endpoint slid into that slot.
+    // The user's own pick comes first, so it is back the moment it is plugged in.
     int32_t wanted = -1;
-    if (restoredIdx >= 0) {
+    if (pickedIdx >= 0) {
+        wanted = pickedIdx;
+    } else if (restoredIdx >= 0) {
         wanted = restoredIdx;
     } else if (!previousId.empty() || m_selectedDeviceIndex < 0) {
         wanted = defaultIdx;
@@ -383,8 +424,18 @@ void MainViewModel::RefreshDevices()
     }
 }
 
+void MainViewModel::ApplyProbe(Row& row, std::optional<::yip::AudioInfo> const& info)
+{
+    row.duration = FormatDuration(info ? info->duration : std::chrono::milliseconds{0});
+    row.subtitle = FormatSubtitle(info, row.sizeBytes);
+    row.probed = info.has_value();
+}
+
 void MainViewModel::RefreshRecordings()
 {
+    // Whatever an earlier refresh is still probing is about to be asked again.
+    ++m_probeGen;
+
     // The last scan doubles as a probe cache. Every open of the window, every
     // stop, delete and settings change rescans the folder, and for FLAC, MP3
     // and M4A a probe is a trip through the shell's property handlers on the
@@ -428,13 +479,8 @@ void MainViewModel::RefreshRecordings()
             r.subtitle = hit->second->subtitle;
             r.probed = true;
         } else {
-            // Read the real headers. Deriving duration from file size and
-            // an assumed 48 kHz stereo float32 is wrong for every other
-            // format, and the format is user-selectable.
-            const auto info = ::yip::ProbeAudio(p);
-            r.duration = FormatDuration(info ? info->duration : std::chrono::milliseconds{0});
-            r.subtitle = FormatSubtitle(info, r.sizeBytes);
-            r.probed = info.has_value();
+            // What is known without opening the file, until it is probed below.
+            r.subtitle = FormatSize(r.sizeBytes);
         }
         m_rows.push_back(std::move(r));
     }
@@ -445,7 +491,63 @@ void MainViewModel::RefreshRecordings()
     std::sort(m_rows.begin(), m_rows.end(),
               [](const Row& a, const Row& b) { return a.modified > b.modified; });
 
+    // Read the real headers. Deriving duration from file size and an assumed
+    // 48 kHz stereo float32 is wrong for every other format, and the format is
+    // user-selectable. Collected after the sort, so the newest fill in first.
+    std::vector<fs::path> unread;
+    for (const auto& r : m_rows) {
+        if (!r.probed) unread.push_back(r.path);
+    }
+    if (unread.size() <= kInlineProbes) {
+        for (auto& r : m_rows) {
+            if (!r.probed) ApplyProbe(r, ::yip::ProbeAudio(r.path));
+        }
+        unread.clear();
+    }
+
     ProjectRecordings();
+    if (!unread.empty()) ProbeInBackground(std::move(unread));
+}
+
+winrt::fire_and_forget MainViewModel::ProbeInBackground(std::vector<fs::path> paths)
+{
+    auto strong = get_strong();
+    const auto queue = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
+    const uint32_t gen = m_probeGen;
+
+    co_await winrt::resume_background();
+
+    // The shell's property handlers are COM objects, and a pool thread has no
+    // apartment. No suspension from here on, so it is balanced on this thread.
+    const HRESULT com = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    Probes found;
+    for (size_t i = 0; i < paths.size() && m_probeGen == gen; ++i) {
+        if (auto info = ::yip::ProbeAudio(paths[i])) found.emplace(paths[i].native(), std::move(*info));
+        if (found.size() < kProbeBatch && i + 1 < paths.size()) continue;
+        queue.TryEnqueue([strong, gen, batch = std::exchange(found, {})]() {
+            if (strong->m_probeGen == gen) strong->ApplyProbes(batch);
+        });
+    }
+    if (SUCCEEDED(com)) ::CoUninitialize();
+}
+
+void MainViewModel::ApplyProbes(Probes const& found)
+{
+    std::unordered_map<std::wstring, const Row*> filled;
+    for (auto& r : m_rows) {
+        const auto hit = found.find(r.path.native());
+        if (hit == found.end()) continue;
+        ApplyProbe(r, hit->second);
+        filled.emplace(r.path.native(), &r);
+    }
+    // Into the rows already on screen rather than a rebuilt list, which would
+    // drop the scroll position and the selection under the user's hand.
+    for (auto const& entry : m_recordings) {
+        const auto hit = filled.find(std::wstring{entry.FullPath()});
+        if (hit == filled.end()) continue;
+        entry.Duration(hit->second->duration);
+        entry.Subtitle(hit->second->subtitle);
+    }
 }
 
 void MainViewModel::ProjectRecordings()
@@ -609,6 +711,8 @@ void MainViewModel::ToggleRecording()
         if (status != REC_STATUS_OK) {
             SetError(LastCoreError(L"Stop failed"));
         } else {
+            // "Stop the take first" and the like are answered now.
+            DismissError();
             SetStatus(L"Saved");
         }
         Raise(L"IsRecording");
@@ -759,6 +863,7 @@ void MainViewModel::SyncRecordingState(bool recording)
         // ToggleRecording; without this the status line went on reading
         // "Recording to …" over an idle window.
         if (fault.empty()) {
+            DismissError();
             SetStatus(L"Saved");
         } else {
             SetError(fault);

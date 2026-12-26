@@ -146,6 +146,25 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # XAML that compiles can still fail to load, which ends the process at
+      # launch. Both start modes have to come up and stay up.
+      - name: Smoke test (launch and stay running)
+        timeout-minutes: 3
+        run: |
+          $exe = (Resolve-Path build/release/yip-app/Release/yip-app.exe).Path
+          foreach ($mode in 'window', 'background') {
+            $launch = @{ FilePath = $exe; PassThru = $true }
+            if ($mode -eq 'background') { $launch.ArgumentList = '--background' }
+            $p = Start-Process @launch
+            Start-Sleep -Seconds 12
+            $p.Refresh()
+            if ($p.HasExited) { throw "yip-app ($mode) exited at launch with code $($p.ExitCode)" }
+            Write-Host "$mode : running, window handle $($p.MainWindowHandle)"
+            if ($mode -eq 'window' -and $p.MainWindowHandle -eq 0) { throw 'no main window appeared' }
+            Stop-Process -Id $p.Id -Force
+            $p.WaitForExit()
+          }
+
   native-arm64:
     name: native ARM64 (cross-compile)
     # windows-latest is Windows Server 2025 carrying Visual Studio 2026, where
