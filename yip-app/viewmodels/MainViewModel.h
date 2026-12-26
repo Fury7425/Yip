@@ -286,6 +286,8 @@ private:
     // Loaded, but released by SuspendPlayback: the transport is the only record
     // of the take until play is pressed again.
     bool m_playbackSuspended{false};
+    // Last tick that found playback running; PlaybackTick times a pause by it.
+    std::chrono::steady_clock::time_point m_lastPlayingStamp{};
     uint64_t m_positionMs{0};
     uint64_t m_durationMs{0};
     float m_playbackLevel{0.0f};

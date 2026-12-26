@@ -327,6 +327,12 @@ LRESULT TrayIcon::Handle(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 return 0;
             }
             break;
+        case WM_ENDSESSION:
+            // Sign-out, shutdown, or an installer closing Yip. The process can
+            // be killed as soon as this returns, and an M4A that was never
+            // finalised is unreadable, so the take is closed here and now.
+            if (wParam) (void)::rec_stop();
+            return 0;
         case WM_DESTROY:
             ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             m_host = nullptr;

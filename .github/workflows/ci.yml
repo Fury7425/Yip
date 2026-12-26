@@ -48,7 +48,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target
-          key: target-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', 'src/**') }}
+          key: target-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', 'audio-core/src/**') }}
           restore-keys: target-${{ runner.os }}-
 
       - name: cargo fmt --check

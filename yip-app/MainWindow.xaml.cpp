@@ -224,6 +224,9 @@ MainWindow::MainWindow(winrt::yip::viewmodels::MainViewModel const& viewModel)
     UpdateRecordButtonShape();
     UpdateEmptyState();
     UpdatePlaybackBar();
+    // Raised while no window existed (a hotkey conflict at launch, a take that
+    // ended by itself in the tray): this window is the first chance to show it.
+    ErrorBar().IsOpen(m_viewModel.HasError());
 
     // Device changes, the global hotkey and the view model's own capture-state
     // sync live in App: they have to work while no window exists.

@@ -63,6 +63,9 @@ constexpr std::chrono::milliseconds kLabelInterval{100};
 // How often the take's size and the free space under it refresh.
 constexpr std::chrono::milliseconds kTakeSizeInterval{1000};
 
+// How long playback may sit paused before its player is released.
+constexpr std::chrono::seconds kPausedReleaseAfter{30};
+
 /// Map an amplitude onto the meter's logarithmic 0..1 travel. A linear bar
 /// spends its whole length in the bottom fifth and tells you nothing.
 float MeterNorm(float amplitude)
@@ -395,44 +398,45 @@ void MainViewModel::RefreshRecordings()
         if (r.probed) known.emplace(r.path.native(), &r);
     }
 
-    const auto& folder = m_settings.output_folder;
+    // error_code overloads throughout: a range-for's ++ throws when the folder
+    // goes away mid-scan (a network share, a pulled USB drive). Size and write
+    // time come from the directory entry, which already carries them; asking by
+    // path opened every file twice more per refresh.
     std::error_code ec;
-    if (fs::exists(folder, ec)) {
-        for (const auto& it : fs::directory_iterator(folder, ec)) {
-            if (ec) break;
-            if (!it.is_regular_file()) continue;
-            const auto& p = it.path();
-            if (!::yip::audiofmt::IsRecordingExtension(ToLower(p.extension().wstring()))) continue;
+    for (fs::directory_iterator it{m_settings.output_folder, ec}, end; !ec && it != end; it.increment(ec)) {
+        std::error_code fileEc;
+        if (!it->is_regular_file(fileEc)) continue;
+        const auto& p = it->path();
+        if (!::yip::audiofmt::IsRecordingExtension(ToLower(p.extension().wstring()))) continue;
 
-            Row r;
-            r.path = p;
-            r.fileName = p.filename().wstring();
-            r.lowerName = ToLower(r.fileName);
-            r.sizeBytes = static_cast<uint64_t>(fs::file_size(p, ec));
-            if (ec) r.sizeBytes = 0;
+        Row r;
+        r.path = p;
+        r.fileName = p.filename().wstring();
+        r.lowerName = ToLower(r.fileName);
+        r.sizeBytes = static_cast<uint64_t>(it->file_size(fileEc));
+        if (fileEc) r.sizeBytes = 0;
 
-            r.modified = fs::last_write_time(p, ec);
-            r.modifiedAt = ec ? std::wstring{} : FormatModified(r.modified);
+        r.modified = it->last_write_time(fileEc);
+        r.modifiedAt = fileEc ? std::wstring{} : FormatModified(r.modified);
 
-            // A write time that could not be read proves nothing; probe again.
-            const auto hit = known.find(p.native());
-            const bool unchanged = !ec && hit != known.end() && hit->second->sizeBytes == r.sizeBytes &&
-                                   hit->second->modified == r.modified;
-            if (unchanged) {
-                r.duration = hit->second->duration;
-                r.subtitle = hit->second->subtitle;
-                r.probed = true;
-            } else {
-                // Read the real headers. Deriving duration from file size and
-                // an assumed 48 kHz stereo float32 is wrong for every other
-                // format, and the format is user-selectable.
-                const auto info = ::yip::ProbeAudio(p);
-                r.duration = FormatDuration(info ? info->duration : std::chrono::milliseconds{0});
-                r.subtitle = FormatSubtitle(info, r.sizeBytes);
-                r.probed = info.has_value();
-            }
-            m_rows.push_back(std::move(r));
+        // A write time that could not be read proves nothing; probe again.
+        const auto hit = known.find(p.native());
+        const bool unchanged = !fileEc && hit != known.end() && hit->second->sizeBytes == r.sizeBytes &&
+                               hit->second->modified == r.modified;
+        if (unchanged) {
+            r.duration = hit->second->duration;
+            r.subtitle = hit->second->subtitle;
+            r.probed = true;
+        } else {
+            // Read the real headers. Deriving duration from file size and
+            // an assumed 48 kHz stereo float32 is wrong for every other
+            // format, and the format is user-selectable.
+            const auto info = ::yip::ProbeAudio(p);
+            r.duration = FormatDuration(info ? info->duration : std::chrono::milliseconds{0});
+            r.subtitle = FormatSubtitle(info, r.sizeBytes);
+            r.probed = info.has_value();
         }
+        m_rows.push_back(std::move(r));
     }
 
     // Newest first, by mtime rather than by name: the folder also holds
@@ -807,6 +811,12 @@ bool MainViewModel::DeleteRecording(winrt::yip::viewmodels::RecordingEntry const
 {
     if (!entry) return false;
     const fs::path path{std::wstring{entry.FullPath()}};
+    // The writer shares its file for delete, so the shell would happily move a
+    // live take to the Recycle Bin while it goes on being written there.
+    if (m_activeRecordingPath && *m_activeRecordingPath == path) {
+        SetError(L"Stop the take before deleting it");
+        return false;
+    }
 
     // Windows will not delete a file the decoder still has open, and a take
     // that is playing is one the user is deleting on purpose.
@@ -1102,7 +1112,17 @@ void MainViewModel::PlaybackTick()
         return;
     }
 
+    // A held player renders silence on a realtime thread, keeps this poll going
+    // and holds the PC awake. Left paused, let it go: the transport stays as it
+    // is and play reopens the file at the held position.
     const bool paused = snapshot.paused != 0;
+    const auto now = std::chrono::steady_clock::now();
+    if (!paused) {
+        m_lastPlayingStamp = now;
+    } else if (now - m_lastPlayingStamp >= kPausedReleaseAfter) {
+        SuspendPlayback();
+        return;
+    }
     if (paused != m_playbackPaused) {
         m_playbackPaused = paused;
         MarkPlayingRow();

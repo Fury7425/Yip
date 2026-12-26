@@ -7,6 +7,7 @@
 #include "RecordingStateBus.h"
 #include "viewmodels/MainViewModel.h"
 
+#include <atomic>
 #include <memory>
 #include <optional>
 
@@ -82,6 +83,9 @@ private:
     winrt::Microsoft::UI::Xaml::Window m_indicator{nullptr};
     std::unique_ptr<::yip::TrayIcon> m_tray;
     std::unique_ptr<::yip::HotkeyManager> m_hotkey;
+    // Set from the watcher's WASAPI thread, cleared on this one. Declared before
+    // the watcher, so it outlives the callback that touches it.
+    std::atomic<bool> m_deviceRefreshQueued{false};
     std::unique_ptr<::yip::interop::DeviceWatcher> m_deviceWatcher;
     ::yip::RecordingStateBus::Token m_stateToken{0};
     winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_idleTimer{nullptr};

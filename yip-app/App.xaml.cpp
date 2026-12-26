@@ -69,10 +69,18 @@ void App::OnLaunched(winrt::Microsoft::UI::Xaml::LaunchActivatedEventArgs const&
     // WASAPI worker thread, so it is marshalled here before touching the view
     // model. Kept windowless, so a hotkey take never aims at a device that
     // has gone.
+    //
+    // Plugging in one headset raises a burst of notifications, and each refresh
+    // enumerates every endpoint and rebuilds the picker, so a refresh already
+    // queued covers the ones that arrive before it runs.
     m_deviceWatcher = std::make_unique<::yip::interop::DeviceWatcher>([this, dispatcher]() {
-        dispatcher.TryEnqueue([this]() {
+        if (m_deviceRefreshQueued.exchange(true)) return;
+        const bool queued = dispatcher.TryEnqueue([this]() {
+            // Cleared first: a change during the refresh queues another.
+            m_deviceRefreshQueued = false;
             if (m_viewModel && !m_quitting) m_viewModel.RefreshDevices();
         });
+        if (!queued) m_deviceRefreshQueued = false;
     });
 
     // Subscribed before any window, so the view model is reconciled before a
@@ -87,6 +95,9 @@ void App::OnLaunched(winrt::Microsoft::UI::Xaml::LaunchActivatedEventArgs const&
     // Started at sign-in: stay in the notification area, no window.
     if (std::wstring_view{::GetCommandLineW()}.find(::yip::startup::kBackgroundArg) !=
         std::wstring_view::npos) {
+        // The window's constructor normally fills the device list. Without one
+        // the hotkey and the tray had no input device to record from.
+        m_viewModel.RefreshDevices();
         RestartIdleTimer();
         return;
     }

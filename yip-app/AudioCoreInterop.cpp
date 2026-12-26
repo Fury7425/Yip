@@ -1,7 +1,6 @@
 #include "pch.h"
 #include "AudioCoreInterop.h"
 
-#include <atomic>
 #include <mmdeviceapi.h>
 #include <wrl/implements.h>
 
@@ -56,25 +55,22 @@ public:
         fire();
         return S_OK;
     }
-    IFACEMETHODIMP OnDefaultDeviceChanged(EDataFlow, ERole, LPCWSTR) override
+    IFACEMETHODIMP OnDefaultDeviceChanged(EDataFlow, ERole role, LPCWSTR) override
     {
-        fire();
+        // One switch is reported once per role; audio-core only reads eConsole.
+        if (role == eConsole) fire();
         return S_OK;
     }
     IFACEMETHODIMP OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
 
 private:
+    // Bursts are coalesced by the receiver (App), where the refresh is queued.
     void fire()
     {
-        // Debounce: only forward if a callback isn't already in flight.
-        if (!m_inflight.exchange(true)) {
-            if (m_cb) m_cb();
-            m_inflight.store(false);
-        }
+        if (m_cb) m_cb();
     }
 
     std::function<void()> m_cb;
-    std::atomic<bool> m_inflight{false};
 };
 
 } // namespace
