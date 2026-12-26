@@ -43,7 +43,7 @@
             <x:Double x:Key="YipFontSection">13</x:Double>
             <x:Double x:Key="YipFontBody">14</x:Double>
             <x:Double x:Key="YipFontCaption">12</x:Double>
-            <x:Double x:Key="YipFontMicro">10</x:Double>
+            <x:Double x:Key="YipFontMicro">11</x:Double>
 
             <!-- ========================= Level meter scale ========================== -->
             <!-- The meter is logarithmic: a linear-amplitude bar spends its whole

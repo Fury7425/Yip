@@ -36,6 +36,14 @@ struct IndicatorWindow : IndicatorWindowT<IndicatorWindow> {
     IndicatorWindow();
     ~IndicatorWindow();
 
+    // What the Stop button does. App stops through the view model, which
+    // reports a save that failed; a bare rec_stop here lost that error.
+    void StopHandler(std::function<void()> handler) { m_onStop = std::move(handler); }
+
+    // Clicks pass through to whatever is under the pill. Persisted.
+    bool ClickThrough() const noexcept { return m_persisted.click_through; }
+    void ToggleClickThrough();
+
     // Event handlers (declared in XAML)
     void OnPillPointerPressed(winrt::Windows::Foundation::IInspectable const& sender,
                               winrt::Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const& args);
@@ -165,6 +173,7 @@ private:
 
     // Field state
     HWND m_hwnd{nullptr};
+    std::function<void()> m_onStop;
     winrt::Windows::System::DispatcherQueueController m_backdropQueue{nullptr};
     winrt::Windows::UI::Composition::Compositor m_backdropCompositor{nullptr};
     // The blur lives on the system compositor, not the XAML one: only its

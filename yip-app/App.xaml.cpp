@@ -30,6 +30,17 @@ namespace {
 // ends, and for XAML to let go of a closed window before the working set is
 // trimmed.
 constexpr auto kIdleDelay = std::chrono::milliseconds(2000);
+
+// Enough of the title bar to grab, in pixels. A saved window whose strip is on
+// no display (a monitor since unplugged) opens at the default place instead.
+constexpr int kTitleStripPx = 40;
+
+/// The pill behind the Window it is held as. Null when there is none.
+winrt::yip::implementation::IndicatorWindow* PillOf(winrt::Microsoft::UI::Xaml::Window const& window)
+{
+    if (!window) return nullptr;
+    return winrt::get_self<winrt::yip::implementation::IndicatorWindow>(window.as<winrt::yip::IndicatorWindow>());
+}
 } // namespace
 
 namespace winrt::yip::implementation {
@@ -69,10 +80,18 @@ void App::OnLaunched(winrt::Microsoft::UI::Xaml::LaunchActivatedEventArgs const&
     // WASAPI worker thread, so it is marshalled here before touching the view
     // model. Kept windowless, so a hotkey take never aims at a device that
     // has gone.
+    //
+    // Plugging in one headset raises a burst of notifications, and each refresh
+    // enumerates every endpoint and rebuilds the picker, so a refresh already
+    // queued covers the ones that arrive before it runs.
     m_deviceWatcher = std::make_unique<::yip::interop::DeviceWatcher>([this, dispatcher]() {
-        dispatcher.TryEnqueue([this]() {
+        if (m_deviceRefreshQueued.exchange(true)) return;
+        const bool queued = dispatcher.TryEnqueue([this]() {
+            // Cleared first: a change during the refresh queues another.
+            m_deviceRefreshQueued = false;
             if (m_viewModel && !m_quitting) m_viewModel.RefreshDevices();
         });
+        if (!queued) m_deviceRefreshQueued = false;
     });
 
     // Subscribed before any window, so the view model is reconciled before a
@@ -87,6 +106,10 @@ void App::OnLaunched(winrt::Microsoft::UI::Xaml::LaunchActivatedEventArgs const&
     // Started at sign-in: stay in the notification area, no window.
     if (std::wstring_view{::GetCommandLineW()}.find(::yip::startup::kBackgroundArg) !=
         std::wstring_view::npos) {
+        // The window's constructor normally fills the device list. Without one
+        // the hotkey and the tray had no input device to record from.
+        m_viewModel.RefreshDevices();
+        NotifyIfHidden(L"Yip needs attention");
         RestartIdleTimer();
         return;
     }
@@ -119,6 +142,25 @@ void App::SetupTray()
     callbacks.onShow = [this]() { ShowMainWindow(); };
     callbacks.onToggleRecording = [this]() { ToggleRecording(); };
     callbacks.onExit = [this]() { Quit(false); };
+    callbacks.onEndSession = [this]() {
+        // The take first: nothing after it is worth losing it for.
+        (void)::rec_stop();
+        RememberWindowRect();
+    };
+    callbacks.isClickThrough = [this]() {
+        auto const* pill = PillOf(m_indicator);
+        return pill ? pill->ClickThrough() : ::yip::IndicatorPersistence::Load().click_through;
+    };
+    callbacks.onToggleClickThrough = [this]() {
+        if (auto* pill = PillOf(m_indicator)) {
+            pill->ToggleClickThrough();
+            return;
+        }
+        // No pill between takes; the next one reads this.
+        auto state = ::yip::IndicatorPersistence::Load();
+        state.click_through = !state.click_through;
+        (void)state.Save();
+    };
     m_tray = std::make_unique<::yip::TrayIcon>(std::move(callbacks));
     m_tray->SetRecording(::yip::RecordingStateBus::IsRecording());
 }
@@ -181,6 +223,8 @@ void App::OnRecordingStateChanged(bool recording)
         EnsureIndicator();
         return;
     }
+    // A clean stop clears the error, so one still standing is this take's.
+    NotifyIfHidden(L"Recording problem");
     RestartIdleTimer();
 }
 
@@ -191,6 +235,11 @@ void App::EnsureIndicator()
     // Recording; it never needs Activate(), since visibility is driven by
     // AppWindow.Show()/Hide() inside it.
     m_indicator = winrt::make<winrt::yip::implementation::IndicatorWindow>();
+    // Only ever a stop: a second click on a pill already fading out must not
+    // start a new take.
+    PillOf(m_indicator)->StopHandler([this]() {
+        if (::rec_is_recording()) ToggleRecording();
+    });
 }
 
 void App::RestartIdleTimer()
@@ -233,10 +282,38 @@ void App::CreateMainWindow()
     auto window = winrt::make<winrt::yip::implementation::MainWindow>(m_viewModel);
     window.Title(L"Yip");
     m_window = window;
-    if (m_windowRect) {
-        if (auto appWindow = m_window.AppWindow()) appWindow.MoveAndResize(*m_windowRect);
+    auto const& s = winrt::get_self<winrt::yip::viewmodels::implementation::MainViewModel>(m_viewModel)->Store();
+    const RECT strip{s.window_x, s.window_y, s.window_x + s.window_w, s.window_y + kTitleStripPx};
+    if (s.window_w > 0 && s.window_h > 0 && ::MonitorFromRect(&strip, MONITOR_DEFAULTTONULL)) {
+        if (auto appWindow = m_window.AppWindow()) {
+            // Two steps: moving onto a display with another DPI rescales the
+            // window, and the saved size has to be what stands afterwards.
+            appWindow.Move({s.window_x, s.window_y});
+            appWindow.Resize({s.window_w, s.window_h});
+        }
     }
     WireMainWindow();
+}
+
+void App::RememberWindowRect()
+{
+    if (!m_window || !m_viewModel) return;
+    auto appWindow = m_window.AppWindow();
+    if (!appWindow) return;
+    auto presenter = appWindow.Presenter().try_as<muw::OverlappedPresenter>();
+    if (presenter && presenter.State() != muw::OverlappedPresenterState::Restored) return;
+
+    const auto pos = appWindow.Position();
+    const auto size = appWindow.Size();
+    auto& s = winrt::get_self<winrt::yip::viewmodels::implementation::MainViewModel>(m_viewModel)->Store();
+    if (s.window_x == pos.X && s.window_y == pos.Y && s.window_w == size.Width && s.window_h == size.Height) {
+        return;
+    }
+    s.window_x = pos.X;
+    s.window_y = pos.Y;
+    s.window_w = size.Width;
+    s.window_h = size.Height;
+    (void)s.AutoSave();
 }
 
 void App::WireMainWindow()
@@ -245,8 +322,9 @@ void App::WireMainWindow()
     auto appWindow = m_window.AppWindow();
     if (!appWindow) return;
 
-    appWindow.Closing([this](muw::AppWindow const& sender, muw::AppWindowClosingEventArgs const& /*args*/) {
+    appWindow.Closing([this](muw::AppWindow const& /*sender*/, muw::AppWindowClosingEventArgs const& /*args*/) {
         if (m_quitting) return;
+        RememberWindowRect();
 
         // Without a registered icon there would be nothing left to click:
         // closing then would strand the process exactly as it used to, alive
@@ -254,14 +332,6 @@ void App::WireMainWindow()
         if (!m_tray || !m_tray->IsLive()) {
             Quit(true);
             return;
-        }
-
-        // Remember a restored window's place for the next one.
-        auto presenter = sender.Presenter().try_as<muw::OverlappedPresenter>();
-        if (!presenter || presenter.State() == muw::OverlappedPresenterState::Restored) {
-            const auto pos = sender.Position();
-            const auto size = sender.Size();
-            m_windowRect = winrt::Windows::Graphics::RectInt32{pos.X, pos.Y, size.Width, size.Height};
         }
 
         // A take being recorded carries on without the window — that is the
@@ -324,6 +394,8 @@ void App::Quit(bool windowAlreadyClosing)
 {
     if (m_quitting) return;
     m_quitting = true;
+    // The Closing handler has already done this when the window is closing.
+    if (!windowAlreadyClosing) RememberWindowRect();
 
     // A take in flight is finalised rather than truncated.
     if (::rec_is_recording()) {
@@ -358,6 +430,15 @@ void App::Quit(bool windowAlreadyClosing)
 
 void App::ToggleRecording()
 {
-    if (m_viewModel && !m_quitting) m_viewModel.ToggleRecording();
+    if (!m_viewModel || m_quitting) return;
+    const bool wasRecording = m_viewModel.IsRecording();
+    m_viewModel.ToggleRecording();
+    if (!wasRecording && !m_viewModel.IsRecording()) NotifyIfHidden(L"Recording did not start");
+}
+
+void App::NotifyIfHidden(const wchar_t* title)
+{
+    if (m_window || !m_tray || !m_viewModel || !m_viewModel.HasError()) return;
+    m_tray->ShowHint(title, m_viewModel.ErrorText().c_str());
 }
 } // namespace winrt::yip::implementation

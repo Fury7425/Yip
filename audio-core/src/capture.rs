@@ -39,7 +39,7 @@ use crate::devices::find_device;
 use crate::error::YipError;
 use crate::ffi::RecConfig;
 use crate::format::Encoding;
-use crate::ring::{METER, RING_CAPACITY_SAMPLES, analyse, split};
+use crate::ring::{METER, analyse, capture_ring_capacity, split};
 use crate::writer::{WriterConfig, run_writer};
 
 /// Owns the running capture session.
@@ -81,14 +81,12 @@ impl Recorder {
         let paused = Arc::new(AtomicBool::new(false));
         let writer_stop = Arc::new(AtomicBool::new(false));
 
-        let (mut producer, consumer) = split(RING_CAPACITY_SAMPLES);
-
         // SAFETY: manual-reset = false (auto-reset), initial state = nonsignaled.
         let stop_event_raw = unsafe { CreateEventW(None, false, false, None)? };
         let stop_event = SendHandle(stop_event_raw);
         let stop_event_for_thread = SendHandle(stop_event_raw);
 
-        let (ready_tx, ready_rx) = channel::<Result<WriterConfig, YipError>>();
+        let (ready_tx, ready_rx) = channel::<Result<Negotiated, YipError>>();
 
         let device_id_owned = device_id.to_string();
         let path_owned: PathBuf = path.to_path_buf();
@@ -106,7 +104,6 @@ impl Recorder {
                     &path_owned,
                     cfg,
                     encoding,
-                    &mut producer,
                     &stop_for_capture,
                     &paused_for_capture,
                     &stop_event_for_thread,
@@ -130,7 +127,7 @@ impl Recorder {
         };
 
         // Wait for capture thread to negotiate the format and report ready.
-        let wcfg = ready_rx
+        let (wcfg, consumer) = ready_rx
             .recv()
             .map_err(|_| YipError::Wasapi("capture thread died before ready".into()))??;
 
@@ -323,6 +320,10 @@ impl Drop for FlagOnDrop {
     }
 }
 
+/// What the capture thread hands back once the stream is open: the format the
+/// writer should expect, and its end of a ring sized for that format.
+type Negotiated = (WriterConfig, rtrb::Consumer<f32>);
+
 /// A started shared-mode capture stream and the format it delivers.
 struct Stream {
     client: IAudioClient,
@@ -342,11 +343,10 @@ fn capture_loop(
     path: &Path,
     cfg: RecConfig,
     encoding: Encoding,
-    producer: &mut rtrb::Producer<f32>,
     stop: &Arc<AtomicBool>,
     paused: &Arc<AtomicBool>,
     stop_event: &SendHandle,
-    ready_tx: &std::sync::mpsc::Sender<Result<WriterConfig, YipError>>,
+    ready_tx: &std::sync::mpsc::Sender<Result<Negotiated, YipError>>,
     on_fault: fn(),
 ) -> Result<(), YipError> {
     // SAFETY: per-thread COM init; balanced by the ComGuard below.
@@ -371,14 +371,18 @@ fn capture_loop(
         }
     };
 
-    let _ = ready_tx.send(Ok(WriterConfig {
+    // Allocated here, before the realtime loop: only now is the format known.
+    let capacity = capture_ring_capacity(stream.sample_rate, stream.channels);
+    let (mut producer, consumer) = split(capacity);
+    let wcfg = WriterConfig {
         path: path.to_path_buf(),
         sample_rate: stream.sample_rate,
         channels: stream.channels,
         encoding,
-    }));
+    };
+    let _ = ready_tx.send(Ok((wcfg, consumer)));
 
-    let result = run_stream(&stream, producer, stop, paused, stop_event);
+    let result = run_stream(&stream, &mut producer, stop, paused, stop_event);
     // SAFETY: client live; idempotent on a stopped or invalidated stream.
     let _ = unsafe { stream.client.Stop() };
 

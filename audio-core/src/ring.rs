@@ -9,9 +9,21 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
-/// Frames the ring can hold before back-pressure. 48 kHz stereo × 5 s ≈ 480 k
-/// samples (1.9 MiB at f32). Plenty of headroom for slow disks.
+/// Smallest capture ring, in samples: 48 kHz stereo × 5 s (1.9 MiB at f32).
 pub const RING_CAPACITY_SAMPLES: usize = 480_000;
+
+/// Seconds of audio the capture ring holds before back-pressure. The writer
+/// flushes to disk every few seconds, and a slow drive can sit on that flush
+/// for a while.
+const RING_SECONDS: usize = 5;
+
+/// Capture ring size for a negotiated format. Sized by time: a fixed sample
+/// count held 5 s at 48 kHz stereo but only 2.5 s at 96 kHz.
+#[must_use]
+pub fn capture_ring_capacity(sample_rate: u32, channels: u16) -> usize {
+    let per_second = sample_rate as usize * usize::from(channels);
+    (per_second * RING_SECONDS).max(RING_CAPACITY_SAMPLES)
+}
 
 /// Frames the playback ring holds between the decoder and the render thread.
 /// 48 kHz stereo x 2 s. Shorter than the capture ring on purpose: every sample
@@ -455,6 +467,15 @@ mod tests {
         assert_eq!(m.dropped_frames(), 0);
         assert_eq!(m.frames_captured(), 0);
         assert!(!m.started());
+    }
+
+    #[test]
+    fn capture_ring_holds_the_same_time_at_every_rate() {
+        assert_eq!(capture_ring_capacity(48_000, 2), 480_000);
+        assert_eq!(capture_ring_capacity(96_000, 2), 960_000);
+        // Never smaller than before, and never zero.
+        assert_eq!(capture_ring_capacity(8_000, 1), RING_CAPACITY_SAMPLES);
+        assert_eq!(capture_ring_capacity(0, 0), RING_CAPACITY_SAMPLES);
     }
 
     #[test]

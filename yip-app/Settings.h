@@ -36,6 +36,18 @@ struct Settings {
     // Off: no pill at all, takes included. A change lands live, mid-take too.
     bool show_indicator{true};
 
+    // Endpoint id of the input the user last picked. Empty until they pick
+    // one; kept while that device is unplugged, so it is chosen again when it
+    // comes back.
+    std::wstring input_device;
+
+    // Where the main window last was, in physical pixels. A zero size means it
+    // has never been saved.
+    int32_t window_x{0};
+    int32_t window_y{0};
+    int32_t window_w{0};
+    int32_t window_h{0};
+
     // Returns the path to the settings file, creating parent dirs.
     static std::filesystem::path SettingsPath();
 
@@ -48,6 +60,13 @@ struct Settings {
 
     // Atomic save (write tmp + rename). Returns false on failure.
     bool Save() const;
+
+    // settings.json is there but could not be read, so this holds defaults.
+    bool unreadable{false};
+
+    // For saves the user did not ask for (the window's place, the device):
+    // never replaces a file that could not be read with the defaults.
+    bool AutoSave() const { return !unreadable && Save(); }
 
     // One listener, told on the saving thread after every successful Save().
     // The pill follows its settings through this, so MainWindow — which owns

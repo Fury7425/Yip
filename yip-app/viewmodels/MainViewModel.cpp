@@ -12,6 +12,7 @@
 #include "ThemeColors.h"
 #include "WavProbe.h"
 
+#include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Windows.ApplicationModel.DataTransfer.h>
 #include <winrt/Windows.Storage.h>
@@ -25,6 +26,7 @@
 #include <iomanip>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
 
 using namespace std::chrono_literals;
 
@@ -62,6 +64,15 @@ constexpr std::chrono::milliseconds kLabelInterval{100};
 
 // How often the take's size and the free space under it refresh.
 constexpr std::chrono::milliseconds kTakeSizeInterval{1000};
+
+// How long playback may sit paused before its player is released.
+constexpr std::chrono::seconds kPausedReleaseAfter{30};
+
+// Up to this many unread files are probed on the spot, so a take that just
+// ended appears complete. More than that (a big folder on first open) goes to a
+// pool thread and lands in batches.
+constexpr size_t kInlineProbes = 8;
+constexpr size_t kProbeBatch = 32;
 
 /// Map an amplitude onto the meter's logarithmic 0..1 travel. A linear bar
 /// spends its whole length in the bottom fifth and tells you nothing.
@@ -288,6 +299,20 @@ void RecordingEntry::SetPlaybackGlyph(bool paused)
     Raise(L"PlayGlyph");
 }
 
+void RecordingEntry::Duration(winrt::hstring const& v)
+{
+    if (m_duration == v) return;
+    m_duration = v;
+    Raise(L"Duration");
+}
+
+void RecordingEntry::Subtitle(winrt::hstring const& v)
+{
+    if (m_subtitle == v) return;
+    m_subtitle = v;
+    Raise(L"Subtitle");
+}
+
 void RecordingEntry::Raise(winrt::hstring const& name)
 {
     m_propertyChanged(*this, winrt::Microsoft::UI::Xaml::Data::PropertyChangedEventArgs{name});
@@ -302,12 +327,26 @@ MainViewModel::MainViewModel()
     fs::create_directories(m_settings.output_folder, ec);
 }
 
-void MainViewModel::SelectedDeviceIndex(int32_t v)
+void MainViewModel::RestoreDeviceIndex(int32_t v)
 {
     if (m_selectedDeviceIndex == v) return;
     m_selectedDeviceIndex = v;
     Raise(L"SelectedDeviceIndex");
     Raise(L"CanRecord");
+}
+
+void MainViewModel::SelectedDeviceIndex(int32_t v)
+{
+    if (m_selectedDeviceIndex == v) return;
+    RestoreDeviceIndex(v);
+
+    // Only a pick lands here with a device: RefreshDevices moves the index
+    // itself, so falling back to the default never overwrites the choice.
+    if (v < 0 || static_cast<uint32_t>(v) >= m_devices.Size()) return;
+    std::wstring id{m_devices.GetAt(static_cast<uint32_t>(v)).Id()};
+    if (id == m_settings.input_device) return;
+    m_settings.input_device = std::move(id);
+    (void)m_settings.AutoSave();
 }
 
 winrt::Microsoft::UI::Xaml::Media::Brush MainViewModel::RecordButtonBrush() const
@@ -346,6 +385,7 @@ void MainViewModel::RefreshDevices()
 
     int defaultIdx = -1;
     int restoredIdx = -1;
+    int pickedIdx = -1;
     int idx = 0;
     for (auto& d : devices) {
         auto id = winrt::to_hstring(d.id);
@@ -354,6 +394,7 @@ void MainViewModel::RefreshDevices()
                                                    d.isCapture, d.isDefault));
         if (d.isDefault && defaultIdx < 0 && d.isCapture) defaultIdx = idx;
         if (!previousId.empty() && id == previousId) restoredIdx = idx;
+        if (!m_settings.input_device.empty() && id == m_settings.input_device) pickedIdx = idx;
         ++idx;
     }
     m_devices.ReplaceAll(entries);
@@ -362,8 +403,11 @@ void MainViewModel::RefreshDevices()
     // so decide from `previousId`, captured before the swap, not from the
     // index. Falling back to the default matters: keeping a stale index would
     // silently point the next take at whichever endpoint slid into that slot.
+    // The user's own pick comes first, so it is back the moment it is plugged in.
     int32_t wanted = -1;
-    if (restoredIdx >= 0) {
+    if (pickedIdx >= 0) {
+        wanted = pickedIdx;
+    } else if (restoredIdx >= 0) {
         wanted = restoredIdx;
     } else if (!previousId.empty() || m_selectedDeviceIndex < 0) {
         wanted = defaultIdx;
@@ -380,8 +424,18 @@ void MainViewModel::RefreshDevices()
     }
 }
 
+void MainViewModel::ApplyProbe(Row& row, std::optional<::yip::AudioInfo> const& info)
+{
+    row.duration = FormatDuration(info ? info->duration : std::chrono::milliseconds{0});
+    row.subtitle = FormatSubtitle(info, row.sizeBytes);
+    row.probed = info.has_value();
+}
+
 void MainViewModel::RefreshRecordings()
 {
+    // Whatever an earlier refresh is still probing is about to be asked again.
+    ++m_probeGen;
+
     // The last scan doubles as a probe cache. Every open of the window, every
     // stop, delete and settings change rescans the folder, and for FLAC, MP3
     // and M4A a probe is a trip through the shell's property handlers on the
@@ -395,44 +449,42 @@ void MainViewModel::RefreshRecordings()
         if (r.probed) known.emplace(r.path.native(), &r);
     }
 
-    const auto& folder = m_settings.output_folder;
+    // error_code overloads throughout: a range-for's ++ throws when the folder
+    // goes away mid-scan (a network share, a pulled USB drive). Size and write
+    // time come from the directory entry, which already carries them; asking by
+    // path opened every file twice more per refresh.
     std::error_code ec;
-    if (fs::exists(folder, ec)) {
-        for (const auto& it : fs::directory_iterator(folder, ec)) {
-            if (ec) break;
-            if (!it.is_regular_file()) continue;
-            const auto& p = it.path();
-            if (!::yip::audiofmt::IsRecordingExtension(ToLower(p.extension().wstring()))) continue;
+    for (fs::directory_iterator it{m_settings.output_folder, ec}, end; !ec && it != end; it.increment(ec)) {
+        std::error_code fileEc;
+        if (!it->is_regular_file(fileEc)) continue;
+        const auto& p = it->path();
+        if (!::yip::audiofmt::IsRecordingExtension(ToLower(p.extension().wstring()))) continue;
 
-            Row r;
-            r.path = p;
-            r.fileName = p.filename().wstring();
-            r.lowerName = ToLower(r.fileName);
-            r.sizeBytes = static_cast<uint64_t>(fs::file_size(p, ec));
-            if (ec) r.sizeBytes = 0;
+        Row r;
+        r.path = p;
+        r.fileName = p.filename().wstring();
+        r.lowerName = ToLower(r.fileName);
+        // Except for a take still being written: its directory entry is only
+        // brought up to date when the file is closed.
+        r.sizeBytes = static_cast<uint64_t>(IsLiveTake(p) ? fs::file_size(p, fileEc) : it->file_size(fileEc));
+        if (fileEc) r.sizeBytes = 0;
 
-            r.modified = fs::last_write_time(p, ec);
-            r.modifiedAt = ec ? std::wstring{} : FormatModified(r.modified);
+        r.modified = it->last_write_time(fileEc);
+        r.modifiedAt = fileEc ? std::wstring{} : FormatModified(r.modified);
 
-            // A write time that could not be read proves nothing; probe again.
-            const auto hit = known.find(p.native());
-            const bool unchanged = !ec && hit != known.end() && hit->second->sizeBytes == r.sizeBytes &&
-                                   hit->second->modified == r.modified;
-            if (unchanged) {
-                r.duration = hit->second->duration;
-                r.subtitle = hit->second->subtitle;
-                r.probed = true;
-            } else {
-                // Read the real headers. Deriving duration from file size and
-                // an assumed 48 kHz stereo float32 is wrong for every other
-                // format, and the format is user-selectable.
-                const auto info = ::yip::ProbeAudio(p);
-                r.duration = FormatDuration(info ? info->duration : std::chrono::milliseconds{0});
-                r.subtitle = FormatSubtitle(info, r.sizeBytes);
-                r.probed = info.has_value();
-            }
-            m_rows.push_back(std::move(r));
+        // A write time that could not be read proves nothing; probe again.
+        const auto hit = known.find(p.native());
+        const bool unchanged = !fileEc && hit != known.end() && hit->second->sizeBytes == r.sizeBytes &&
+                               hit->second->modified == r.modified;
+        if (unchanged) {
+            r.duration = hit->second->duration;
+            r.subtitle = hit->second->subtitle;
+            r.probed = true;
+        } else {
+            // What is known without opening the file, until it is probed below.
+            r.subtitle = FormatSize(r.sizeBytes);
         }
+        m_rows.push_back(std::move(r));
     }
 
     // Newest first, by mtime rather than by name: the folder also holds
@@ -441,7 +493,63 @@ void MainViewModel::RefreshRecordings()
     std::sort(m_rows.begin(), m_rows.end(),
               [](const Row& a, const Row& b) { return a.modified > b.modified; });
 
+    // Read the real headers. Deriving duration from file size and an assumed
+    // 48 kHz stereo float32 is wrong for every other format, and the format is
+    // user-selectable. Collected after the sort, so the newest fill in first.
+    std::vector<fs::path> unread;
+    for (const auto& r : m_rows) {
+        if (!r.probed) unread.push_back(r.path);
+    }
+    if (unread.size() <= kInlineProbes) {
+        for (auto& r : m_rows) {
+            if (!r.probed) ApplyProbe(r, ::yip::ProbeAudio(r.path));
+        }
+        unread.clear();
+    }
+
     ProjectRecordings();
+    if (!unread.empty()) ProbeInBackground(std::move(unread));
+}
+
+winrt::fire_and_forget MainViewModel::ProbeInBackground(std::vector<fs::path> paths)
+{
+    auto strong = get_strong();
+    const auto queue = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
+    const uint32_t gen = m_probeGen;
+
+    co_await winrt::resume_background();
+
+    // The shell's property handlers are COM objects, and a pool thread has no
+    // apartment. No suspension from here on, so it is balanced on this thread.
+    const HRESULT com = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    Probes found;
+    for (size_t i = 0; i < paths.size() && m_probeGen == gen; ++i) {
+        found.emplace(paths[i].native(), ::yip::ProbeAudio(paths[i]));
+        if (found.size() < kProbeBatch && i + 1 < paths.size()) continue;
+        queue.TryEnqueue([strong, gen, batch = std::exchange(found, {})]() {
+            if (strong->m_probeGen == gen) strong->ApplyProbes(batch);
+        });
+    }
+    if (SUCCEEDED(com)) ::CoUninitialize();
+}
+
+void MainViewModel::ApplyProbes(Probes const& found)
+{
+    std::unordered_map<std::wstring, const Row*> filled;
+    for (auto& r : m_rows) {
+        const auto hit = found.find(r.path.native());
+        if (hit == found.end()) continue;
+        ApplyProbe(r, hit->second);
+        filled.emplace(r.path.native(), &r);
+    }
+    // Into the rows already on screen rather than a rebuilt list, which would
+    // drop the scroll position and the selection under the user's hand.
+    for (auto const& entry : m_recordings) {
+        const auto hit = filled.find(std::wstring{entry.FullPath()});
+        if (hit == filled.end()) continue;
+        entry.Duration(hit->second->duration);
+        entry.Subtitle(hit->second->subtitle);
+    }
 }
 
 void MainViewModel::ProjectRecordings()
@@ -570,6 +678,14 @@ void MainViewModel::Tick()
         Raise(L"ElapsedText");
     }
 
+    // A take can be held from the pill or the tray, and a stopped clock alone
+    // does not say so.
+    const bool takePaused = snapshot.paused != 0;
+    if (snapshot.recording != 0 && takePaused != m_takePaused) {
+        m_takePaused = takePaused;
+        SetStatus(takePaused ? L"Paused, not recording" : L"Recording");
+    }
+
     // Size on disk and room left. A stat per part and a volume query, so once
     // a second rather than per meter tick — and at once when a take starts.
     if (snapshot.recording == 0) {
@@ -605,6 +721,8 @@ void MainViewModel::ToggleRecording()
         if (status != REC_STATUS_OK) {
             SetError(LastCoreError(L"Stop failed"));
         } else {
+            // "Stop the take first" and the like are answered now.
+            DismissError();
             SetStatus(L"Saved");
         }
         Raise(L"IsRecording");
@@ -646,6 +764,7 @@ void MainViewModel::ToggleRecording()
     DismissError();
     m_isRecording = true;
     m_activeRecordingPath = path;
+    m_takePaused = false;
     m_meterHold = 0.0f;
     m_clipCount = 0;
     m_dropoutCount = 0;
@@ -679,7 +798,9 @@ void MainViewModel::ApplySettings(winrt::hstring const& folder, uint32_t sampleR
 
     std::error_code ec;
     fs::create_directories(m_settings.output_folder, ec);
-    if (!m_settings.Save()) {
+    if (m_settings.Save()) {
+        m_settings.unreadable = false;
+    } else {
         SetError(L"Could not write settings.json");
     }
     if (startAtLogin != ::yip::startup::IsEnabled() && !::yip::startup::SetEnabled(startAtLogin)) {
@@ -751,10 +872,10 @@ void MainViewModel::SyncRecordingState(bool recording)
         // Ended without a window ticking, the last reading would outlive it.
         SetTakeSizeText(L"");
         RefreshRecordings();
-        // A take stopped from the pill or the tray lands here, not in
-        // ToggleRecording; without this the status line went on reading
-        // "Recording to …" over an idle window.
+        // Stopped without ToggleRecording: a take that failed by itself, or one
+        // closed because Windows is shutting down.
         if (fault.empty()) {
+            DismissError();
             SetStatus(L"Saved");
         } else {
             SetError(fault);
@@ -807,6 +928,12 @@ bool MainViewModel::DeleteRecording(winrt::yip::viewmodels::RecordingEntry const
 {
     if (!entry) return false;
     const fs::path path{std::wstring{entry.FullPath()}};
+    // The writer shares its file for delete, so the shell would happily move a
+    // live take to the Recycle Bin while it goes on being written there.
+    if (IsLiveTake(path)) {
+        SetError(L"Stop the take before deleting it");
+        return false;
+    }
 
     // Windows will not delete a file the decoder still has open, and a take
     // that is playing is one the user is deleting on purpose.
@@ -841,7 +968,7 @@ bool MainViewModel::RenameRecording(winrt::yip::viewmodels::RecordingEntry const
 {
     if (!entry) return false;
     const fs::path path{std::wstring{entry.FullPath()}};
-    if (m_activeRecordingPath && *m_activeRecordingPath == path) {
+    if (IsLiveTake(path)) {
         SetError(L"Stop the take before renaming it");
         return false;
     }
@@ -983,9 +1110,10 @@ void MainViewModel::TogglePlayback()
     if (!m_playbackLoaded) return;
 
     if (m_playbackSuspended) {
-        // Nothing is open: the window was closed with this take loaded. Reopen
-        // it at the held position rather than from the top — pressing play on
-        // a transport that reads 01:23 means 01:23.
+        // Nothing is open: the window was closed with this take loaded, or it
+        // sat paused long enough to be released. Reopen it at the held position
+        // rather than from the top — pressing play on a transport that reads
+        // 01:23 means 01:23.
         if (m_isRecording) {
             SetError(L"Stop the take first \u2014 playing one back would end up in the recording");
             return;
@@ -1046,6 +1174,8 @@ void MainViewModel::SeekPlayback(uint64_t positionMs)
     // position it reports lags the drag by a tick or two and the scrubber
     // would fight the thumb.
     m_positionMs = positionMs;
+    // Still in use: the paused player is not released under a seek in flight.
+    m_lastPlayingStamp = std::chrono::steady_clock::now();
     m_positionText =
         winrt::hstring{FormatDuration(std::chrono::milliseconds{static_cast<long long>(positionMs)})};
     Raise(L"PlaybackPositionMs");
@@ -1064,7 +1194,7 @@ void MainViewModel::SuspendPlayback()
         if (snapshot.duration_ms > 0) m_durationMs = snapshot.duration_ms;
     }
     // Stop, not pause: a held player keeps the endpoint running on silence and
-    // the file open, and a hidden window has no business doing either.
+    // the file open, and neither a closed window nor a long pause needs that.
     (void)play_stop();
 
     m_playbackSuspended = true;
@@ -1102,7 +1232,17 @@ void MainViewModel::PlaybackTick()
         return;
     }
 
+    // A held player renders silence on a realtime thread, keeps this poll going
+    // and holds the PC awake. Left paused, let it go: the transport stays as it
+    // is and play reopens the file at the held position.
     const bool paused = snapshot.paused != 0;
+    const auto now = std::chrono::steady_clock::now();
+    if (!paused) {
+        m_lastPlayingStamp = now;
+    } else if (now - m_lastPlayingStamp >= kPausedReleaseAfter) {
+        SuspendPlayback();
+        return;
+    }
     if (paused != m_playbackPaused) {
         m_playbackPaused = paused;
         MarkPlayingRow();
@@ -1214,6 +1354,14 @@ std::filesystem::path MainViewModel::NextRecordingPath() const
         path = m_settings.output_folder / (stem + L"-" + std::to_wstring(n) + ext);
     }
     return path;
+}
+
+bool MainViewModel::IsLiveTake(fs::path const& path) const
+{
+    if (!m_activeRecordingPath || path.parent_path() != m_activeRecordingPath->parent_path()) return false;
+    const auto stem = path.stem().wstring();
+    const auto live = m_activeRecordingPath->stem().wstring();
+    return stem == live || stem.starts_with(live + L" (part ");
 }
 
 void MainViewModel::SetStatus(winrt::hstring const& s)

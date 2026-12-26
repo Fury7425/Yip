@@ -227,7 +227,7 @@
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                        <TextBlock Text="PEAK" FontSize="9" CharacterSpacing="110"
+                        <TextBlock Text="PEAK" FontSize="10" CharacterSpacing="110"
                                    VerticalAlignment="Center"
                                    Foreground="{ThemeResource YipTextTertiaryBrush}" />
                         <TextBlock Text="{x:Bind ViewModel.PeakLabel, Mode=OneWay}"
@@ -238,7 +238,7 @@
                     </StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6"
                                 VerticalAlignment="Center">
-                        <TextBlock Text="RMS" FontSize="9" CharacterSpacing="110"
+                        <TextBlock Text="RMS" FontSize="10" CharacterSpacing="110"
                                    VerticalAlignment="Center"
                                    Foreground="{ThemeResource YipTextTertiaryBrush}" />
                         <TextBlock Text="{x:Bind ViewModel.RmsLabel, Mode=OneWay}"
@@ -255,20 +255,28 @@
                                VerticalAlignment="Center"
                                Foreground="{ThemeResource YipTextTertiaryBrush}"
                                AutomationProperties.Name="Recording size and free space" />
-                    <StackPanel x:Name="ClipLamp" Grid.Column="3" Spacing="3" Opacity="0.18"
-                                Tapped="OnAcknowledgeClip"
-                                ToolTipService.ToolTip="Clipping detected. Click to reset."
-                                AutomationProperties.Name="Clip indicator">
-                        <StackPanel.OpacityTransition>
+                    <!-- A button, so the keyboard can reset it too. Only a tab
+                         stop while lit (MainWindow::UpdateClipLamp). -->
+                    <Button x:Name="ClipLamp" Grid.Column="3" Opacity="0.18"
+                            IsTabStop="False"
+                            Click="OnAcknowledgeClip"
+                            Background="Transparent" BorderThickness="0"
+                            Padding="4,2" Margin="-4,-2"
+                            MinWidth="0" MinHeight="0"
+                            ToolTipService.ToolTip="Clipping detected. Click to reset."
+                            AutomationProperties.Name="Clip indicator, reset">
+                        <Button.OpacityTransition>
                             <ScalarTransition Duration="0:0:0.15" />
-                        </StackPanel.OpacityTransition>
-                        <Border Width="24" Height="3" CornerRadius="2"
-                                HorizontalAlignment="Center"
-                                Background="{ThemeResource YipClipLitBrush}" />
-                        <TextBlock Text="CLIP" FontSize="9" CharacterSpacing="110"
-                                   HorizontalAlignment="Center"
-                                   Foreground="{ThemeResource YipClipLitBrush}" />
-                    </StackPanel>
+                        </Button.OpacityTransition>
+                        <StackPanel Spacing="3">
+                            <Border Width="24" Height="3" CornerRadius="2"
+                                    HorizontalAlignment="Center"
+                                    Background="{ThemeResource YipClipLitBrush}" />
+                            <TextBlock Text="CLIP" FontSize="10" CharacterSpacing="110"
+                                       HorizontalAlignment="Center"
+                                       Foreground="{ThemeResource YipClipLitBrush}" />
+                        </StackPanel>
+                    </Button>
                 </Grid>
 
                 <!-- Record -->
@@ -322,7 +330,7 @@
                     </Button>
                     <TextBlock Text="{x:Bind ViewModel.HotkeyLabel, Mode=OneWay}"
                                FontFamily="Cascadia Mono,Consolas,Courier New"
-                               FontSize="9"
+                               FontSize="10"
                                HorizontalAlignment="Center"
                                Foreground="{ThemeResource YipTextTertiaryBrush}" />
                 </StackPanel>
@@ -410,7 +418,7 @@
                                         <TextBlock Text="{x:Bind FileName}"
                                                    TextTrimming="CharacterEllipsis"
                                                    FontSize="{StaticResource YipFontCaption}" />
-                                        <TextBlock Text="{x:Bind Subtitle}"
+                                        <TextBlock Text="{x:Bind Subtitle, Mode=OneWay}"
                                                    FontSize="{StaticResource YipFontMicro}"
                                                    TextTrimming="CharacterEllipsis"
                                                    Foreground="{ThemeResource YipTextTertiaryBrush}" />
@@ -434,7 +442,7 @@
                                     </FontIcon>
 
                                     <StackPanel Grid.Column="2" Spacing="2" MinWidth="86">
-                                        <TextBlock Text="{x:Bind Duration}"
+                                        <TextBlock Text="{x:Bind Duration, Mode=OneWay}"
                                                    FontFamily="Cascadia Mono,Consolas,Courier New"
                                                    FontSize="{StaticResource YipFontCaption}"
                                                    TextAlignment="Right"

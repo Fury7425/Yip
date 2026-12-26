@@ -6,7 +6,6 @@
     hero-dark.png    main window, dark theme    (same size as hero-light)
     pill-dot.png     the pill in dot style
     playback.png     transport strip under the list, a take playing
-    settings.png     Settings dialog (formats, hotkey, folder)
     tray.png         notification-area icon and its menu
 -->
 
@@ -49,12 +48,13 @@ No AI, no cloud, no telemetry. Yip makes no network calls at all.
 ### Recording pill
 
 A small indicator at the top or bottom of the screen. Tap it and Pause and
-Stop bud off its end. It lets clicks pass through, and it can shrink to a
-single dot that holds just the recording light.
+Stop bud off its end. It can shrink to a single dot that holds just the
+recording light. `Ctrl`+click it to let clicks pass through to whatever is
+underneath, and turn that off again from the tray menu.
 
 <p align="center">
   <img src="docs/media/pill-dot.png" alt="The pill in dot style" width="240">
-  <img src="docs/media/pill-pill.png" alt="The pill in dot style" width="240">
+  <img src="docs/media/pill-pill.png" alt="The pill with its meter and clock" width="240">
 </p>
 
 ### Built-in playback
@@ -68,10 +68,6 @@ level meter, and seeking while you drag stays smooth. The same lock-free
 engine as capture runs it in reverse.
 
 ### Four formats, no extra encoders
-
-<p align="center">
-  <img src="docs/media/settings.png" alt="Settings dialog with format, quality, hotkey and recordings folder" width="400">
-</p>
 
 | Format | Settings                    | Good for |
 |--------|-----------------------------|----------|
@@ -124,6 +120,7 @@ is built for recording without leaving what you were doing.
 | `Ctrl+R`      | Start / stop recording (in the window) |
 | `Ctrl+P`      | Play / pause the selected recording |
 | `Ctrl+F`      | Search recordings |
+| `F2`          | Rename the selected recording |
 | `F5`          | Refresh the recordings list |
 
 ## Install

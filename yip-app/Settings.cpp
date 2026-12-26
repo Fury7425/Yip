@@ -66,7 +66,12 @@ Settings Settings::Load()
 {
     const auto path = SettingsPath();
     std::ifstream in(path, std::ios::binary);
-    if (!in) return Defaults();
+    if (!in) {
+        std::error_code ec;
+        Settings s = Defaults();
+        s.unreadable = fs::exists(path, ec);
+        return s;
+    }
 
     std::stringstream buf;
     buf << in.rdbuf();
@@ -76,9 +81,12 @@ Settings Settings::Load()
     const auto wide = winrt::to_hstring(u8);
 
     wdj::JsonObject obj{nullptr};
-    if (!wdj::JsonObject::TryParse(wide, obj)) return Defaults();
-
     Settings s = Defaults();
+    if (!wdj::JsonObject::TryParse(wide, obj)) {
+        s.unreadable = true;
+        return s;
+    }
+
     if (obj.HasKey(L"output_folder")) {
         const auto folder = obj.GetNamedString(L"output_folder", L"");
         if (!folder.empty()) s.output_folder = std::wstring{folder};
@@ -116,6 +124,13 @@ Settings Settings::Load()
     if (obj.HasKey(L"show_indicator")) {
         s.show_indicator = obj.GetNamedBoolean(L"show_indicator", true);
     }
+    if (obj.HasKey(L"input_device")) {
+        s.input_device = std::wstring{obj.GetNamedString(L"input_device", L"")};
+    }
+    s.window_x = static_cast<int32_t>(obj.GetNamedNumber(L"window_x", 0.0));
+    s.window_y = static_cast<int32_t>(obj.GetNamedNumber(L"window_y", 0.0));
+    s.window_w = static_cast<int32_t>(obj.GetNamedNumber(L"window_w", 0.0));
+    s.window_h = static_cast<int32_t>(obj.GetNamedNumber(L"window_h", 0.0));
     return s;
 }
 
@@ -133,6 +148,11 @@ bool Settings::Save() const
     obj.SetNamedValue(L"pill_style", wdj::JsonValue::CreateStringValue(pill_dot ? L"dot" : L"pill"));
     obj.SetNamedValue(L"pill_edge", wdj::JsonValue::CreateStringValue(pill_bottom ? L"bottom" : L"top"));
     obj.SetNamedValue(L"show_indicator", wdj::JsonValue::CreateBooleanValue(show_indicator));
+    obj.SetNamedValue(L"input_device", wdj::JsonValue::CreateStringValue(input_device));
+    obj.SetNamedValue(L"window_x", wdj::JsonValue::CreateNumberValue(window_x));
+    obj.SetNamedValue(L"window_y", wdj::JsonValue::CreateNumberValue(window_y));
+    obj.SetNamedValue(L"window_w", wdj::JsonValue::CreateNumberValue(window_w));
+    obj.SetNamedValue(L"window_h", wdj::JsonValue::CreateNumberValue(window_h));
 
     const auto path = SettingsPath();
     std::error_code ec;

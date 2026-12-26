@@ -1233,6 +1233,12 @@ void IndicatorWindow::ApplyClickThrough(bool enable)
     m_persisted.click_through = enable;
 }
 
+void IndicatorWindow::ToggleClickThrough()
+{
+    ApplyClickThrough(!m_persisted.click_through);
+    (void)m_persisted.Save();
+}
+
 // ============================================================ Composition
 
 void IndicatorWindow::BuildCompositionLayer()
@@ -1965,14 +1971,13 @@ void IndicatorWindow::AnimatePillOpacity(float to, int ms)
 void IndicatorWindow::OnPillPointerPressed(winrt::Windows::Foundation::IInspectable const& /*sender*/,
                                            muxi::PointerRoutedEventArgs const& args)
 {
-    // Ctrl+click → flip click-through. Nothing else happens on the press: the
+    // Ctrl+click → click-through on; the tray menu turns it off again. Nothing else happens on the press: the
     // pill cannot be moved, so there is no drag to start and no pointer to
     // capture, and a plain press falls through as a "tap" for state expansion.
     const auto mods = args.KeyModifiers();
     if ((mods & winrt::Windows::System::VirtualKeyModifiers::Control) ==
         winrt::Windows::System::VirtualKeyModifiers::Control) {
-        ApplyClickThrough(!m_persisted.click_through);
-        (void)m_persisted.Save();
+        ToggleClickThrough();
     }
 }
 
@@ -1994,8 +1999,8 @@ void IndicatorWindow::OnPillTapped(winrt::Windows::Foundation::IInspectable cons
 void IndicatorWindow::OnStopClicked(winrt::Windows::Foundation::IInspectable const& /*sender*/,
                                     mux::RoutedEventArgs const& /*args*/)
 {
-    (void)::rec_stop();
-    // No transition here: rec_stop fires the audio-core state callback, and
+    if (m_onStop) m_onStop();
+    // No transition here: stopping fires the audio-core state callback, and
     // OnRecordingStateChanged pulls the pill through Saving → Idle.
     ResetAutoCollapseTimer();
 }

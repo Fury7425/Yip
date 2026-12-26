@@ -13,8 +13,8 @@ constexpr wchar_t kHostClass[] = L"YipTrayHostWindow";
 constexpr UINT kTrayCallback = WM_APP + 1;
 constexpr UINT kIconId = 1;
 constexpr UINT_PTR kRetryTimer = 1;
-constexpr UINT_PTR kSilenceTimer = 2;
-constexpr UINT kSilenceCheckMs = 1000;
+constexpr UINT_PTR kTakeTimer = 2;
+constexpr UINT kTakeCheckMs = 1000;
 
 // Long enough that drawing breath or reading a line is not "no signal". The
 // tray is the one surface that exists with the window closed and the pill
@@ -24,6 +24,8 @@ constexpr uint64_t kSilenceWarnMs = 10000;
 constexpr UINT kCmdToggleRecording = 0x100;
 constexpr UINT kCmdShow = 0x101;
 constexpr UINT kCmdExit = 0x102;
+constexpr UINT kCmdTogglePause = 0x103;
+constexpr UINT kCmdClickThrough = 0x104;
 
 // NIM_ADD fails while the shell is still coming up, which is exactly the case
 // when Yip is launched at sign-in. Giving up on the first failure is the other
@@ -33,6 +35,7 @@ constexpr UINT kRetryIntervalMs = 1000;
 
 constexpr wchar_t kTipIdle[] = L"Yip — idle";
 constexpr wchar_t kTipRecording[] = L"Yip — recording";
+constexpr wchar_t kTipPaused[] = L"Yip — paused, not recording";
 constexpr wchar_t kTipSilent[] = L"Yip — recording, no signal";
 
 // Broadcast by the shell when the taskbar is (re)created: explorer restarting
@@ -114,6 +117,7 @@ HICON TrayIcon::CurrentIcon() const noexcept
 const wchar_t* TrayIcon::CurrentTip() const noexcept
 {
     if (!m_recording) return kTipIdle;
+    if (m_paused) return kTipPaused;
     return m_silent ? kTipSilent : kTipRecording;
 }
 
@@ -121,19 +125,20 @@ void TrayIcon::SetRecording(bool recording)
 {
     if (m_recording == recording) return;
     m_recording = recording;
+    m_paused = false;
     m_silent = false;
     m_silenceHinted = false;
     if (m_host) {
         if (recording) {
-            ::SetTimer(m_host, kSilenceTimer, kSilenceCheckMs, nullptr);
+            ::SetTimer(m_host, kTakeTimer, kTakeCheckMs, nullptr);
         } else {
-            ::KillTimer(m_host, kSilenceTimer);
+            ::KillTimer(m_host, kTakeTimer);
         }
     }
     ApplyIconState();
 }
 
-void TrayIcon::CheckSilence()
+void TrayIcon::CheckTake()
 {
     RecMeter meter{};
     if (::rec_meter(&meter) != REC_STATUS_OK) return;
@@ -144,8 +149,11 @@ void TrayIcon::CheckSilence()
     const bool silent =
         meter.recording != 0 && meter.paused == 0 && (noPackets || meter.silent_ms >= kSilenceWarnMs);
 
-    if (silent != m_silent) {
+    const bool paused = meter.recording != 0 && meter.paused != 0;
+
+    if (silent != m_silent || paused != m_paused) {
         m_silent = silent;
+        m_paused = paused;
         ApplyIconState();
     }
     // Once a take: a noise-gated mic goes quiet at every pause, and the tooltip
@@ -186,12 +194,21 @@ bool TrayIcon::AddIcon()
 
     m_added = true;
     m_addAttempts = 0;
+    if (!m_pendingTitle.empty()) {
+        ShowHint(m_pendingTitle.c_str(), m_pendingBody.c_str());
+        m_pendingTitle.clear();
+        m_pendingBody.clear();
+    }
     return true;
 }
 
 void TrayIcon::ShowHint(const wchar_t* title, const wchar_t* body)
 {
-    if (!m_added || !m_host) return;
+    if (!m_added || !m_host) {
+        m_pendingTitle = title;
+        m_pendingBody = body;
+        return;
+    }
 
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
@@ -199,8 +216,10 @@ void TrayIcon::ShowHint(const wchar_t* title, const wchar_t* body)
     nid.uID = kIconId;
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;  // a window closing is not an event worth a chime
-    ::wcscpy_s(nid.szInfoTitle, title);
-    ::wcscpy_s(nid.szInfo, body);
+    // Truncating copies: an error message is as long as it is, and wcscpy_s ends
+    // the process over one that does not fit.
+    ::wcsncpy_s(nid.szInfoTitle, title, _TRUNCATE);
+    ::wcsncpy_s(nid.szInfo, body, _TRUNCATE);
     ::Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
@@ -237,8 +256,17 @@ void TrayIcon::ShowMenu(POINT anchor)
 
     ::AppendMenuW(menu, MF_STRING, kCmdToggleRecording,
                   m_recording ? L"Stop recording" : L"Start recording");
+    if (m_recording) {
+        ::AppendMenuW(menu, MF_STRING, kCmdTogglePause,
+                      ::rec_is_paused() ? L"Resume recording" : L"Pause recording");
+    }
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     ::AppendMenuW(menu, MF_STRING, kCmdShow, L"Open Yip");
+    // Ctrl+click on the pill turns this on, and from then on the pill cannot be
+    // clicked to turn it back off. This is the way out.
+    const bool clickThrough = m_callbacks.isClickThrough && m_callbacks.isClickThrough();
+    ::AppendMenuW(menu, MF_STRING | (clickThrough ? MF_CHECKED : MF_UNCHECKED), kCmdClickThrough,
+                  L"Clicks pass through the pill");
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     ::AppendMenuW(menu, MF_STRING, kCmdExit, L"Exit");
 
@@ -258,6 +286,18 @@ void TrayIcon::ShowMenu(POINT anchor)
     switch (command) {
         case kCmdToggleRecording:
             if (m_callbacks.onToggleRecording) m_callbacks.onToggleRecording();
+            break;
+        case kCmdTogglePause:
+            // The pill picks the change up from its next meter snapshot.
+            if (::rec_is_paused()) {
+                (void)::rec_resume();
+            } else {
+                (void)::rec_pause();
+            }
+            CheckTake(); // with the pill off, the tooltip is what says so
+            break;
+        case kCmdClickThrough:
+            if (m_callbacks.onToggleClickThrough) m_callbacks.onToggleClickThrough();
             break;
         case kCmdShow:
             if (m_callbacks.onShow) m_callbacks.onShow();
@@ -322,11 +362,17 @@ LRESULT TrayIcon::Handle(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 AddIcon();
                 return 0;
             }
-            if (wParam == kSilenceTimer) {
-                CheckSilence();
+            if (wParam == kTakeTimer) {
+                CheckTake();
                 return 0;
             }
             break;
+        case WM_ENDSESSION:
+            // Sign-out, shutdown, or an installer closing Yip. The process can
+            // be killed as soon as this returns, and an M4A that was never
+            // finalised is unreadable, so the take is closed here and now.
+            if (wParam && m_callbacks.onEndSession) m_callbacks.onEndSession();
+            return 0;
         case WM_DESTROY:
             ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             m_host = nullptr;
