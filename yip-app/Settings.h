@@ -61,6 +61,13 @@ struct Settings {
     // Atomic save (write tmp + rename). Returns false on failure.
     bool Save() const;
 
+    // settings.json is there but could not be read, so this holds defaults.
+    bool unreadable{false};
+
+    // For saves the user did not ask for (the window's place, the device):
+    // never replaces a file that could not be read with the defaults.
+    bool AutoSave() const { return !unreadable && Save(); }
+
     // One listener, told on the saving thread after every successful Save().
     // The pill follows its settings through this, so MainWindow — which owns
     // the dialog — never has to know the indicator exists. Pass nullptr to

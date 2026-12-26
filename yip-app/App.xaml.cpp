@@ -142,6 +142,11 @@ void App::SetupTray()
     callbacks.onShow = [this]() { ShowMainWindow(); };
     callbacks.onToggleRecording = [this]() { ToggleRecording(); };
     callbacks.onExit = [this]() { Quit(false); };
+    callbacks.onEndSession = [this]() {
+        // The take first: nothing after it is worth losing it for.
+        (void)::rec_stop();
+        RememberWindowRect();
+    };
     callbacks.isClickThrough = [this]() {
         auto const* pill = PillOf(m_indicator);
         return pill ? pill->ClickThrough() : ::yip::IndicatorPersistence::Load().click_through;
@@ -281,7 +286,10 @@ void App::CreateMainWindow()
     const RECT strip{s.window_x, s.window_y, s.window_x + s.window_w, s.window_y + kTitleStripPx};
     if (s.window_w > 0 && s.window_h > 0 && ::MonitorFromRect(&strip, MONITOR_DEFAULTTONULL)) {
         if (auto appWindow = m_window.AppWindow()) {
-            appWindow.MoveAndResize({s.window_x, s.window_y, s.window_w, s.window_h});
+            // Two steps: moving onto a display with another DPI rescales the
+            // window, and the saved size has to be what stands afterwards.
+            appWindow.Move({s.window_x, s.window_y});
+            appWindow.Resize({s.window_w, s.window_h});
         }
     }
     WireMainWindow();
@@ -305,7 +313,7 @@ void App::RememberWindowRect()
     s.window_y = pos.Y;
     s.window_w = size.Width;
     s.window_h = size.Height;
-    (void)s.Save();
+    (void)s.AutoSave();
 }
 
 void App::WireMainWindow()

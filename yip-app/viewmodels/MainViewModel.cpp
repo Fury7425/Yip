@@ -346,7 +346,7 @@ void MainViewModel::SelectedDeviceIndex(int32_t v)
     std::wstring id{m_devices.GetAt(static_cast<uint32_t>(v)).Id()};
     if (id == m_settings.input_device) return;
     m_settings.input_device = std::move(id);
-    (void)m_settings.Save();
+    (void)m_settings.AutoSave();
 }
 
 winrt::Microsoft::UI::Xaml::Media::Brush MainViewModel::RecordButtonBrush() const
@@ -464,7 +464,9 @@ void MainViewModel::RefreshRecordings()
         r.path = p;
         r.fileName = p.filename().wstring();
         r.lowerName = ToLower(r.fileName);
-        r.sizeBytes = static_cast<uint64_t>(it->file_size(fileEc));
+        // Except for a take still being written: its directory entry is only
+        // brought up to date when the file is closed.
+        r.sizeBytes = static_cast<uint64_t>(IsLiveTake(p) ? fs::file_size(p, fileEc) : it->file_size(fileEc));
         if (fileEc) r.sizeBytes = 0;
 
         r.modified = it->last_write_time(fileEc);
@@ -522,7 +524,7 @@ winrt::fire_and_forget MainViewModel::ProbeInBackground(std::vector<fs::path> pa
     const HRESULT com = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     Probes found;
     for (size_t i = 0; i < paths.size() && m_probeGen == gen; ++i) {
-        if (auto info = ::yip::ProbeAudio(paths[i])) found.emplace(paths[i].native(), std::move(*info));
+        found.emplace(paths[i].native(), ::yip::ProbeAudio(paths[i]));
         if (found.size() < kProbeBatch && i + 1 < paths.size()) continue;
         queue.TryEnqueue([strong, gen, batch = std::exchange(found, {})]() {
             if (strong->m_probeGen == gen) strong->ApplyProbes(batch);
@@ -676,6 +678,14 @@ void MainViewModel::Tick()
         Raise(L"ElapsedText");
     }
 
+    // A take can be held from the pill or the tray, and a stopped clock alone
+    // does not say so.
+    const bool takePaused = snapshot.paused != 0;
+    if (snapshot.recording != 0 && takePaused != m_takePaused) {
+        m_takePaused = takePaused;
+        SetStatus(takePaused ? L"Paused, not recording" : L"Recording");
+    }
+
     // Size on disk and room left. A stat per part and a volume query, so once
     // a second rather than per meter tick — and at once when a take starts.
     if (snapshot.recording == 0) {
@@ -754,6 +764,7 @@ void MainViewModel::ToggleRecording()
     DismissError();
     m_isRecording = true;
     m_activeRecordingPath = path;
+    m_takePaused = false;
     m_meterHold = 0.0f;
     m_clipCount = 0;
     m_dropoutCount = 0;
@@ -787,7 +798,9 @@ void MainViewModel::ApplySettings(winrt::hstring const& folder, uint32_t sampleR
 
     std::error_code ec;
     fs::create_directories(m_settings.output_folder, ec);
-    if (!m_settings.Save()) {
+    if (m_settings.Save()) {
+        m_settings.unreadable = false;
+    } else {
         SetError(L"Could not write settings.json");
     }
     if (startAtLogin != ::yip::startup::IsEnabled() && !::yip::startup::SetEnabled(startAtLogin)) {
@@ -859,9 +872,8 @@ void MainViewModel::SyncRecordingState(bool recording)
         // Ended without a window ticking, the last reading would outlive it.
         SetTakeSizeText(L"");
         RefreshRecordings();
-        // A take stopped from the pill or the tray lands here, not in
-        // ToggleRecording; without this the status line went on reading
-        // "Recording to …" over an idle window.
+        // Stopped without ToggleRecording: a take that failed by itself, or one
+        // closed because Windows is shutting down.
         if (fault.empty()) {
             DismissError();
             SetStatus(L"Saved");
@@ -918,7 +930,7 @@ bool MainViewModel::DeleteRecording(winrt::yip::viewmodels::RecordingEntry const
     const fs::path path{std::wstring{entry.FullPath()}};
     // The writer shares its file for delete, so the shell would happily move a
     // live take to the Recycle Bin while it goes on being written there.
-    if (m_activeRecordingPath && *m_activeRecordingPath == path) {
+    if (IsLiveTake(path)) {
         SetError(L"Stop the take before deleting it");
         return false;
     }
@@ -956,7 +968,7 @@ bool MainViewModel::RenameRecording(winrt::yip::viewmodels::RecordingEntry const
 {
     if (!entry) return false;
     const fs::path path{std::wstring{entry.FullPath()}};
-    if (m_activeRecordingPath && *m_activeRecordingPath == path) {
+    if (IsLiveTake(path)) {
         SetError(L"Stop the take before renaming it");
         return false;
     }
@@ -1098,9 +1110,10 @@ void MainViewModel::TogglePlayback()
     if (!m_playbackLoaded) return;
 
     if (m_playbackSuspended) {
-        // Nothing is open: the window was closed with this take loaded. Reopen
-        // it at the held position rather than from the top — pressing play on
-        // a transport that reads 01:23 means 01:23.
+        // Nothing is open: the window was closed with this take loaded, or it
+        // sat paused long enough to be released. Reopen it at the held position
+        // rather than from the top — pressing play on a transport that reads
+        // 01:23 means 01:23.
         if (m_isRecording) {
             SetError(L"Stop the take first \u2014 playing one back would end up in the recording");
             return;
@@ -1161,6 +1174,8 @@ void MainViewModel::SeekPlayback(uint64_t positionMs)
     // position it reports lags the drag by a tick or two and the scrubber
     // would fight the thumb.
     m_positionMs = positionMs;
+    // Still in use: the paused player is not released under a seek in flight.
+    m_lastPlayingStamp = std::chrono::steady_clock::now();
     m_positionText =
         winrt::hstring{FormatDuration(std::chrono::milliseconds{static_cast<long long>(positionMs)})};
     Raise(L"PlaybackPositionMs");
@@ -1179,7 +1194,7 @@ void MainViewModel::SuspendPlayback()
         if (snapshot.duration_ms > 0) m_durationMs = snapshot.duration_ms;
     }
     // Stop, not pause: a held player keeps the endpoint running on silence and
-    // the file open, and a hidden window has no business doing either.
+    // the file open, and neither a closed window nor a long pause needs that.
     (void)play_stop();
 
     m_playbackSuspended = true;
@@ -1339,6 +1354,14 @@ std::filesystem::path MainViewModel::NextRecordingPath() const
         path = m_settings.output_folder / (stem + L"-" + std::to_wstring(n) + ext);
     }
     return path;
+}
+
+bool MainViewModel::IsLiveTake(fs::path const& path) const
+{
+    if (!m_activeRecordingPath || path.parent_path() != m_activeRecordingPath->parent_path()) return false;
+    const auto stem = path.stem().wstring();
+    const auto live = m_activeRecordingPath->stem().wstring();
+    return stem == live || stem.starts_with(live + L" (part ");
 }
 
 void MainViewModel::SetStatus(winrt::hstring const& s)

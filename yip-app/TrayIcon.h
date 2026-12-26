@@ -13,6 +13,7 @@
 // [SingleInstance.h](SingleInstance.h).
 
 #include <functional>
+#include <string>
 
 #include <windows.h>
 
@@ -25,6 +26,7 @@ public:
         std::function<void()> onExit;             // menu
         std::function<bool()> isClickThrough;     // menu check mark
         std::function<void()> onToggleClickThrough;
+        std::function<void()> onEndSession;       // Windows is ending the process
     };
 
     explicit TrayIcon(Callbacks callbacks);
@@ -39,7 +41,8 @@ public:
     // closed to the tray (on Windows 11 a new icon starts life in the overflow
     // flyout, so it cannot say that by being there), warns of a take with no
     // signal and reports errors no window is open to show. Text too long for a
-    // balloon is cut. No-op until the icon is registered.
+    // balloon is cut. Asked before the icon is registered, the last one waits
+    // for it: at sign-in the shell is often not ready yet.
     void ShowHint(const wchar_t* title, const wchar_t* body);
 
     // True once the shell has accepted the icon.
@@ -66,7 +69,8 @@ private:
     void RemoveIcon();
     void ApplyIconState();
     void ShowMenu(POINT anchor);
-    void CheckSilence();
+    // Paused and no-signal, off one meter snapshot. Every second during a take.
+    void CheckTake();
     HICON CurrentIcon() const noexcept;
     const wchar_t* CurrentTip() const noexcept;
 
@@ -76,8 +80,12 @@ private:
     HICON m_iconRecording{nullptr};
     bool m_added{false};
     bool m_recording{false};
+    bool m_paused{false};
     bool m_silent{false};
     bool m_silenceHinted{false};
     int m_addAttempts{0};
+    // A balloon asked for before there was an icon to hang it on.
+    std::wstring m_pendingTitle;
+    std::wstring m_pendingBody;
 };
 } // namespace yip

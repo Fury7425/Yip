@@ -66,7 +66,12 @@ Settings Settings::Load()
 {
     const auto path = SettingsPath();
     std::ifstream in(path, std::ios::binary);
-    if (!in) return Defaults();
+    if (!in) {
+        std::error_code ec;
+        Settings s = Defaults();
+        s.unreadable = fs::exists(path, ec);
+        return s;
+    }
 
     std::stringstream buf;
     buf << in.rdbuf();
@@ -76,9 +81,12 @@ Settings Settings::Load()
     const auto wide = winrt::to_hstring(u8);
 
     wdj::JsonObject obj{nullptr};
-    if (!wdj::JsonObject::TryParse(wide, obj)) return Defaults();
-
     Settings s = Defaults();
+    if (!wdj::JsonObject::TryParse(wide, obj)) {
+        s.unreadable = true;
+        return s;
+    }
+
     if (obj.HasKey(L"output_folder")) {
         const auto folder = obj.GetNamedString(L"output_folder", L"");
         if (!folder.empty()) s.output_folder = std::wstring{folder};

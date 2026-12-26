@@ -161,6 +161,7 @@ jobs:
             if ($p.HasExited) { throw "yip-app ($mode) exited at launch with code $($p.ExitCode)" }
             Write-Host "$mode : running, window handle $($p.MainWindowHandle)"
             if ($mode -eq 'window' -and $p.MainWindowHandle -eq 0) { throw 'no main window appeared' }
+            if ($mode -eq 'background' -and $p.MainWindowHandle -ne 0) { throw 'a window opened with --background' }
             Stop-Process -Id $p.Id -Force
             $p.WaitForExit()
           }

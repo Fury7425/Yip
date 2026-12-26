@@ -223,7 +223,8 @@ private:
         bool probed{false};
     };
 
-    using Probes = std::unordered_map<std::wstring, ::yip::AudioInfo>;
+    // Empty where a file could not be read.
+    using Probes = std::unordered_map<std::wstring, std::optional<::yip::AudioInfo>>;
 
     void Raise(winrt::hstring const& name);
     static void ApplyProbe(Row& row, std::optional<::yip::AudioInfo> const& info);
@@ -232,6 +233,8 @@ private:
     winrt::fire_and_forget ProbeInBackground(std::vector<std::filesystem::path> paths);
     void ApplyProbes(Probes const& found);
     std::filesystem::path NextRecordingPath() const;
+    // One of the running take's files: itself, or a "(part N)" it rolled into.
+    bool IsLiveTake(std::filesystem::path const& path) const;
     void SetStatus(winrt::hstring const& s);
     void SetError(winrt::hstring const& s);
     void SetTakeSizeText(winrt::hstring const& s);
@@ -282,6 +285,8 @@ private:
     winrt::hstring m_statusText{L"Ready"};
     winrt::hstring m_errorText{L""};
     bool m_isRecording{false};
+    // The running take is held, as of the last tick.
+    bool m_takePaused{false};
 
     winrt::hstring m_filterText{L""};
     winrt::hstring m_recordingsSummary{L""};
